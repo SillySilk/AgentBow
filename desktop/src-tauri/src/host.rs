@@ -205,7 +205,8 @@ pub fn run() {
     info!("HTTP+WS listening on http://127.0.0.1:{}", actual_port);
     // BOW_PORT_FILE: tell whoever started us which port we got (it can differ
     // from BOW_WS_PORT when that one is busy).
-    if let Ok(path) = std::env::var("BOW_PORT_FILE") {
+    let port_file = std::env::var("BOW_PORT_FILE").ok();
+    if let Some(path) = &port_file {
         if let Err(e) = std::fs::write(&path, actual_port.to_string()) {
             tracing::warn!("could not write BOW_PORT_FILE {}: {}", path, e);
         }
@@ -252,6 +253,7 @@ pub fn run() {
         let engine = app_state.llm_engine.clone();
         let browser = app_state.controlled_browser.clone();
         crate::idle::touch();
+        let port_file = port_file.clone();
         rt.spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -259,6 +261,10 @@ pub fn run() {
                     info!("idle for {}s — closing the browser and exiting", secs);
                     browser.close().await;
                     engine.stop().await;
+                    // The port is no longer ours; don't leave it advertised.
+                    if let Some(path) = &port_file {
+                        let _ = std::fs::remove_file(path);
+                    }
                     std::process::exit(0);
                 }
             }

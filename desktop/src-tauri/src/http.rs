@@ -43,7 +43,13 @@ pub fn build_router(state: AppState, mcp: McpManager, web_dir: PathBuf) -> Route
         .not_found_service(tower_http::services::ServeFile::new(index));
 
     Router::new()
-        .route("/api/health", get(|| async { "ok" }))
+        // A health check counts as activity for the idle exit (a caller checks,
+        // then connects; Bow must not exit in between), and names the app so a
+        // caller can tell Bow from whatever else may answer on the port.
+        .route("/api/health", get(|| async {
+            crate::idle::touch();
+            ([("x-app", "bow")], "ok")
+        }))
         .route("/api/config", get(config_handler))
         .route("/ws", get(ws_upgrade))
         .merge(crate::web_api::routes())
