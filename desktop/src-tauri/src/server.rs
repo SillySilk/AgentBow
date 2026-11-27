@@ -101,6 +101,8 @@ pub async fn run_ws(
     mcp: crate::tools::mcp::McpManager,
 ) -> Result<()> {
     let (mut ws_sink, mut ws_source) = socket.split();
+    // An open connection counts as "in use" for the idle exit.
+    let _in_use = crate::idle::Busy::new();
 
     let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
 
@@ -212,6 +214,7 @@ pub async fn run_ws(
                         let busy_clone = busy.clone();
 
                         tokio::spawn(async move {
+                            let _in_use = crate::idle::Busy::new();
                             let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(128);
 
                             let out_fwd = out.clone();
@@ -319,6 +322,8 @@ pub async fn run_ws(
                         scrape_cancel.store(false, Ordering::Relaxed);
                         let cancel = scrape_cancel.clone();
                         tokio::spawn(async move {
+                            // Keep Bow alive until the scrape ends, even if the client left.
+                            let _in_use = crate::idle::Busy::new();
                             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::tools::image_search::ScrapeEvent>();
                             // Forward events to the client as they arrive.
                             let fwd_tx = out_tx.clone();
@@ -371,6 +376,8 @@ pub async fn run_ws(
                         scrape_cancel.store(false, Ordering::Relaxed);
                         let cancel = scrape_cancel.clone();
                         tokio::spawn(async move {
+                            // Keep Bow alive until the scrape ends, even if the client left.
+                            let _in_use = crate::idle::Busy::new();
                             let dest = match crate::web_api::resolve_within_workspace(&workspace, &dest_dir) {
                                 Some(p) => p.to_string_lossy().to_string(),
                                 None => {
@@ -486,6 +493,8 @@ pub async fn run_ws(
                         scrape_cancel.store(false, Ordering::Relaxed);
                         let cancel = scrape_cancel.clone();
                         tokio::spawn(async move {
+                            // Keep Bow alive until the scrape ends, even if the client left.
+                            let _in_use = crate::idle::Busy::new();
                             let dest = match crate::web_api::resolve_within_workspace(&workspace, &dest_dir) {
                                 Some(p) => p.to_string_lossy().to_string(),
                                 None => { let _ = out_tx.send(json!({"type":"scrape_event","kind":"error","message":"dest_dir outside workspace"}).to_string()).await; return; }

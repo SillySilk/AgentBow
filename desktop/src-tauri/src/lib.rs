@@ -1,5 +1,6 @@
 mod auth;
 mod host;
+mod idle;
 mod http;
 mod llm_engine;
 mod local_llm;

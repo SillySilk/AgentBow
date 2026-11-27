@@ -203,6 +203,13 @@ pub fn run() {
         }
     };
     info!("HTTP+WS listening on http://127.0.0.1:{}", actual_port);
+    // BOW_PORT_FILE: tell whoever started us which port we got (it can differ
+    // from BOW_WS_PORT when that one is busy).
+    if let Ok(path) = std::env::var("BOW_PORT_FILE") {
+        if let Err(e) = std::fs::write(&path, actual_port.to_string()) {
+            tracing::warn!("could not write BOW_PORT_FILE {}: {}", path, e);
+        }
+    }
 
     let server_state = app_state.clone();
     let dir = web_dir();
@@ -233,6 +240,26 @@ pub fn run() {
                             tracing::warn!("auto-load failed: {}", e);
                         }
                     }
+                }
+            }
+        });
+    }
+
+    // BOW_IDLE_EXIT_SECS: exit once nothing has used Bow for that long (no open
+    // connection, no running scrape), closing the scrape browser first. Lets an
+    // agent add-on start Bow on demand without it staying in memory.
+    if let Some(secs) = crate::idle::exit_after() {
+        let engine = app_state.llm_engine.clone();
+        let browser = app_state.controlled_browser.clone();
+        crate::idle::touch();
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                if crate::idle::idle_for().map_or(false, |i| i >= secs) {
+                    info!("idle for {}s — closing the browser and exiting", secs);
+                    browser.close().await;
+                    engine.stop().await;
+                    std::process::exit(0);
                 }
             }
         });

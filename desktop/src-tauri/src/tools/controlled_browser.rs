@@ -217,6 +217,14 @@ impl ControlledBrowser {
         }
     }
 
+    /// Close the browser and its processes (used before Bow exits).
+    pub async fn close(&self) {
+        if let Some(mut st) = self.inner.lock().await.take() {
+            let _ = st.browser.close().await;
+            let _ = st.browser.wait().await;
+        }
+    }
+
     #[cfg(test)]
     pub async fn is_running(&self) -> bool {
         self.inner.lock().await.is_some()
