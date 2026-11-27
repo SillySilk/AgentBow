@@ -216,8 +216,9 @@ pub fn run() {
         }
     });
 
-    // Auto-load the last-used model (engine.json), if it still exists.
-    {
+    // Auto-load the last-used model (engine.json), if it still exists — never when
+    // a shared engine is in use, or two copies of a model would fill the card.
+    if config.engine_url.is_none() {
         let engine = app_state.llm_engine.clone();
         let ctx = config.ctx_size;
         let models_dir = config.models_dir.clone();
@@ -243,6 +244,9 @@ pub fn run() {
         let url = url.clone();
         move || {
             std::thread::sleep(std::time::Duration::from_millis(600));
+            if std::env::var("BOW_NO_BROWSER").map(|v| v == "1").unwrap_or(false) {
+                return; // started headless, e.g. by an agent add-on
+            }
             let _ = std::process::Command::new("cmd")
                 .args(["/C", "start", "", &url])
                 .spawn();

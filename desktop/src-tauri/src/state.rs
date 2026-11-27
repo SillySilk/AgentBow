@@ -16,6 +16,9 @@ pub struct Config {
     pub models_dir: PathBuf,
     /// Context size (tokens) used when loading a model into the local engine.
     pub ctx_size: u32,
+    /// BOW_ENGINE_URL: use an engine someone else runs (e.g. Engine Manager at
+    /// http://127.0.0.1:8090) instead of starting Bow's own llama-server.
+    pub engine_url: Option<String>,
 }
 
 impl Config {
@@ -27,6 +30,7 @@ impl Config {
             ws_port: 9357,
             workspace_root,
             searxng_url: "http://localhost:8888".to_string(),
+            engine_url: None,
             models_dir: PathBuf::from(r"C:\AI\models"),
             ctx_size: 8192,
         }
@@ -62,6 +66,9 @@ impl Config {
             .unwrap_or_else(|_| "8192".to_string())
             .parse::<u32>()
             .context("BOW_CTX_SIZE must be a valid u32")?;
+        let engine_url = std::env::var("BOW_ENGINE_URL").ok()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
 
         Ok(Config {
             tavily_api_key,
@@ -71,6 +78,7 @@ impl Config {
             searxng_url,
             models_dir,
             ctx_size,
+            engine_url,
         })
     }
 }
@@ -115,7 +123,10 @@ impl AppState {
         Self {
             shell_session: ShellSessionManager::new(),
             controlled_browser: ControlledBrowser::new(browser_profile),
-            llm_engine: LlmEngine::new(bin_dir),
+            llm_engine: match &config.engine_url {
+                Some(url) => LlmEngine::external(url.clone()),
+                None => LlmEngine::new(bin_dir),
+            },
             models_dir: Arc::new(Mutex::new(models_dir)),
             config,
         }

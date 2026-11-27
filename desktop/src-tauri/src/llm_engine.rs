@@ -302,6 +302,8 @@ struct EngineInner {
     generation: u64,
 }
 
+fn m_has_no_status(m: &serde_json::Value) -> bool { m.get("status").is_none() }
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct EngineStatus {
     pub state: String,
@@ -326,6 +328,9 @@ impl EngineStatus {
 pub struct LlmEngine {
     inner: Arc<Mutex<EngineInner>>,
     bin_dir: PathBuf,
+    /// Set when Bow uses an engine it does not own (BOW_ENGINE_URL). Bow then never
+    /// starts, loads or stops a model; it only reports what that engine has loaded.
+    external: Option<String>,
     /// Shared across clones: one job for the whole process, held until exit.
     #[cfg(windows)]
     job: Option<Arc<winjob::KillOnCloseJob>>,
@@ -352,8 +357,58 @@ impl LlmEngine {
                 generation: 0,
             })),
             bin_dir,
+            external: None,
             #[cfg(windows)]
             job,
+        }
+    }
+
+    /// An engine Bow does not own, at `base_url` (OpenAI-style, e.g. Engine Manager).
+    pub fn external(base_url: String) -> Self {
+        LlmEngine {
+            inner: Arc::new(Mutex::new(EngineInner {
+                child: None, state: "stopped".into(), error: None, model: None, port: None,
+                generation: 0,
+            })),
+            bin_dir: PathBuf::new(),
+            external: Some(base_url),
+            #[cfg(windows)]
+            job: None,
+        }
+    }
+
+    pub fn is_external(&self) -> bool { self.external.is_some() }
+
+    /// Ask the shared engine which model is loaded. llama-server's router lists every
+    /// model with a status; a single-model server lists just one, with no status.
+    async fn external_status(base: &str) -> EngineStatus {
+        let down = |msg: String| EngineStatus {
+            state: "stopped".into(), error: Some(msg), model: None, base_url: None, vision: false,
+        };
+        let client = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5)).build() {
+            Ok(c) => c,
+            Err(e) => return down(e.to_string()),
+        };
+        let v: serde_json::Value = match client.get(format!("{}/v1/models", base)).send().await {
+            Ok(r) => match r.json().await { Ok(v) => v, Err(e) => return down(e.to_string()) },
+            Err(_) => return down(format!("the shared engine at {} is not running — start Engine Manager", base)),
+        };
+        let list = v["data"].as_array().cloned().unwrap_or_default();
+        let loaded = list.iter().find(|m| m["status"]["value"].as_str() == Some("loaded"))
+            .or_else(|| if list.len() == 1 && m_has_no_status(&list[0]) { list.first() } else { None });
+        match loaded {
+            Some(m) => {
+                let name = m["id"].as_str().unwrap_or_default().to_string();
+                let vision = m["architecture"]["input_modalities"].as_array()
+                    .map(|a| a.iter().any(|x| x.as_str() == Some("image"))).unwrap_or(false);
+                EngineStatus {
+                    state: "ready".into(), error: None,
+                    model: Some(ModelEntry { path: PathBuf::new(), name, size_bytes: 0, quant: None, mmproj: None }),
+                    base_url: Some(base.to_string()), vision,
+                }
+            }
+            None => down("no model is loaded in the shared engine — load one in Engine Manager".into()),
         }
     }
 
@@ -367,6 +422,9 @@ impl LlmEngine {
     }
 
     pub async fn status(&self) -> EngineStatus {
+        if let Some(base) = &self.external {
+            return Self::external_status(base).await;
+        }
         let g = self.inner.lock().await;
         EngineStatus {
             state: g.state.clone(),
@@ -378,6 +436,9 @@ impl LlmEngine {
     }
 
     pub async fn stop(&self) {
+        if self.external.is_some() {
+            return; // not ours to stop
+        }
         let mut g = self.inner.lock().await;
         g.generation += 1; // invalidate any in-flight load()
         if let Some(mut c) = g.child.take() {
@@ -391,6 +452,9 @@ impl LlmEngine {
 
     /// Stop any running server, spawn llama-server on `entry`, wait for /health.
     pub async fn load(&self, entry: ModelEntry, ctx_size: u32) -> Result<()> {
+        if self.external.is_some() {
+            return Err(anyhow!("Bow is using the shared engine — load models in Engine Manager"));
+        }
         if !is_loadable_quant(&entry.quant) {
             return Err(anyhow!(
                 "'{}' is unquantized (tag {:?}) — Bow only loads quantized GGUFs (Q*/IQ*)",
@@ -716,5 +780,23 @@ mod tests {
         std::fs::write(&f, "not json").unwrap();
         assert_eq!(load_persist(&f).ctx_size, 8192); // corrupt → default
         std::fs::remove_file(&f).ok();
+    }
+}
+
+#[cfg(test)]
+mod external_engine_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn external_engine_never_loads_or_spawns() {
+        let eng = LlmEngine::external("http://127.0.0.1:1".into());
+        assert!(eng.is_external());
+        let entry = ModelEntry { path: PathBuf::from(r"C:\m\a-Q4_K_M.gguf"), name: "a".into(),
+                                 size_bytes: 1, quant: Some("Q4_K_M".into()), mmproj: None };
+        assert!(eng.load(entry, 4096).await.is_err());
+        eng.stop().await; // no-op, must not panic
+        let st = eng.status().await;
+        assert_eq!(st.state, "stopped");
+        assert!(st.error.unwrap().contains("not running"));
     }
 }

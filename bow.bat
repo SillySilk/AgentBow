@@ -3,8 +3,9 @@ REM Bow Image Studio launcher — builds web UI + backend, then runs.
 REM Stop any running instance first so the binary can be relinked (no "Access denied").
 REM /T kills the whole tree so the child llama-server can't be orphaned and lock its exe.
 taskkill /F /T /IM bow-desktop.exe >nul 2>&1
-REM Belt-and-suspenders: reap any orphaned llama-server from a prior crashed/aborted run.
-taskkill /F /IM llama-server.exe >nul 2>&1
+REM Belt-and-suspenders: reap an orphaned llama-server from a prior crashed/aborted run.
+REM Only Bow's own copy: other apps (Engine Manager) run llama-server.exe too.
+powershell -NoProfile -Command "Get-Process llama-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '%~dp0*' } | Stop-Process -Force" >nul 2>&1
 REM ~1s pause that works under a non-interactive shell (timeout needs a real console).
 ping -n 2 127.0.0.1 >nul
 pushd "%~dp0desktop\webapp"
