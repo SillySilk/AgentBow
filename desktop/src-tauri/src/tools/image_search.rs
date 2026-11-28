@@ -596,15 +596,6 @@ pub async fn image_download(
     let mut log = SessionLog::new(log_dir, query);
     log.push(format!("dest_dir: {}", dest_dir));
 
-    let client = reqwest::Client::builder()
-        .cookie_store(true)  // DDG requires session cookies from page request to carry into i.js API
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-                     (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .map_err(|e| anyhow::anyhow!("Failed to build HTTP client: {}", e))?;
-
     // A single results page yields ~50 images, so over-fetch per page and paginate
     // until we have `count` *successful* downloads (or the enabled sources run out).
     const MAX_SCRAPE_PAGES: usize = 12;
@@ -726,8 +717,8 @@ pub async fn image_download(
             }
         }
         if source_enabled(&sources, "ddg") {
-            jobs.push(Box::pin(scrape_duckduckgo_images(
-                &client, query, per_page_max, page, large_only,
+            jobs.push(Box::pin(scrape_duckduckgo_via_browser(
+                &fetch, query, per_page_max, page, large_only,
             )));
         }
         let results: Vec<ScrapeResult> = futures_util::future::join_all(jobs).await;
@@ -1033,94 +1024,76 @@ fn ddg_filter_string(large_only: bool) -> &'static str {
     if large_only { ",size:Large,,,," } else { ",,,,," }
 }
 
-async fn scrape_duckduckgo_images(
-    client: &reqwest::Client,
+/// DuckDuckGo through the browser, like the other engines. Its image API (`i.js`)
+/// refuses plain HTTP clients (403 since 2026-11), so the results page is opened in
+/// a real tab and the page asks `i.js` itself, as DDG's own script does.
+async fn scrape_duckduckgo_via_browser(
+    fetch: &BrowserFetch<'_>,
     query: &str,
     max: usize,
     page: usize,
     large_only: bool,
 ) -> ScrapeResult {
+    const TAB: &str = "ddg";
+    let browser = fetch.browser;
+    let _tab = browser.lock_tab(TAB).await;
     let encoded = urlencoding::encode(query);
-    let offset = page * 100; // DDG's i.js `s` param pages ~100 results at a time
-
-    // Step 1: Pre-seed safe search OFF in cookie store by visiting DDG with kp=-2
-    // This causes DDG to set the safe search preference cookie in our cookie jar
-    let _ = client.get("https://duckduckgo.com/?kp=-2")
-        .header("Accept", "text/html,*/*;q=0.8")
-        .send().await;
-
-    // Step 2: Now do the actual image search — cookies carry the safe search pref
     let page_url = format!("https://duckduckgo.com/?q={}&iax=images&ia=images&kp=-2", encoded);
+    let cookies: &[(&str, &str, &str)] = &[("kp", "-2", ".duckduckgo.com")];
 
-    let html = match client.get(&page_url)
-        .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .header("Sec-Fetch-Dest", "document")
-        .header("Sec-Fetch-Mode", "navigate")
-        .header("Sec-Fetch-Site", "none")
-        .send().await
-    {
-        Err(e) => return ScrapeResult::err("DDG", format!("page request: {}", e)),
-        Ok(r) if !r.status().is_success() =>
-            return ScrapeResult::err("DDG", format!("page HTTP {}", r.status())),
-        Ok(r) => match r.text().await {
-            Err(e) => return ScrapeResult::err("DDG", format!("page read: {}", e)),
-            Ok(h) => h,
-        }
+    let html = match with_deadline(
+        "DDG results page", ENGINE_FETCH_TIMEOUT,
+        browser.scrape_search_page_in(TAB, &page_url, 0, cookies),
+    ).await {
+        Ok(h) => h,
+        Err(e) => return ScrapeResult::err("DDG", format!("browser: {}", e)),
     };
-
     let vqd = match extract_vqd(&html) {
         Some(v) => v,
         None => {
-            // VQD missing — log the HTML snippet to help diagnose layout changes
-            return ScrapeResult { source: "DDG", urls: vec![], error: None,
-                debug_hint: Some(format!("vqd not found. HTML: {:.400}",
-                    html.chars().take(400).collect::<String>().replace('\n', " "))) };
-        }
-    };
-
-    let api_url = format!(
-        "https://duckduckgo.com/i.js?q={}&vqd={}&o=json&l=us-en&s={}&f={}&p=-2",
-        encoded, vqd, offset, ddg_filter_string(large_only)
-    );
-    info!("DDG vqd={}", vqd);
-    let resp = match client.get(&api_url)
-        // DDG's i.js 403s when the Referer carries the search query; it accepts the
-        // bare origin. (Verified: full page-URL Referer → 403, "https://duckduckgo.com/" → 200.)
-        .header("Referer", "https://duckduckgo.com/")
-        .header("Accept", "application/json, text/javascript, */*; q=0.01")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .header("X-Requested-With", "XMLHttpRequest")
-        .header("Sec-Fetch-Dest", "empty")
-        .header("Sec-Fetch-Mode", "cors")
-        .header("Sec-Fetch-Site", "same-origin")
-        .send().await
-    {
-        Err(e) => return ScrapeResult::err("DDG", format!("api request: {}", e)),
-        Ok(r) => r,
-    };
-
-    if !resp.status().is_success() {
-        return ScrapeResult::err("DDG", format!("api HTTP {}", resp.status()));
-    }
-
-    match resp.json::<serde_json::Value>().await {
-        Err(e) => ScrapeResult::err("DDG", format!("json: {}", e)),
-        Ok(data) => {
-            let mut urls = Vec::new();
-            if let Some(results) = data["results"].as_array() {
-                for r in results {
-                    if urls.len() >= max { break; }
-                    if let Some(u) = r["image"].as_str() {
-                        if u.starts_with("http") { urls.push(u.to_string()); }
-                    }
-                }
+            if is_captcha_page(&html) {
+                browser.show_tab(TAB).await;
             }
-            let raw = data.to_string();
-            ScrapeResult::ok("DDG", urls, &raw)
+            dump_debug_html(fetch.log_dir, "DDG", &html);
+            return ScrapeResult::err("DDG", "no search token on the results page".to_string());
         }
+    };
+    let api = format!(
+        "/i.js?q={}&vqd={}&o=json&l=us-en&s={}&f={}&p=-2",
+        encoded, vqd, page * 100, ddg_filter_string(large_only)
+    );
+    let js = format!(
+        "fetch({}, {{headers: {{'Accept': 'application/json'}}}})\
+         .then(r => r.ok ? r.text() : ('HTTP ' + r.status))",
+        serde_json::to_string(&api).unwrap_or_default()
+    );
+    let body = match browser.eval_in(TAB, &js).await {
+        Ok(b) => b,
+        Err(e) => return ScrapeResult::err("DDG", format!("api: {}", e)),
+    };
+    if body.starts_with("HTTP ") {
+        return ScrapeResult::err("DDG", format!("api {}", body));
     }
+    let urls = parse_ddg_results(&body, max);
+    ScrapeResult::ok("DDG", urls, &body)
 }
+
+/// Original image URLs from a DDG `i.js` JSON reply.
+fn parse_ddg_results(body: &str, max: usize) -> Vec<String> {
+    let data: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    data["results"].as_array().map(|rs| {
+        rs.iter()
+            .filter_map(|r| r["image"].as_str())
+            .filter(|u| u.starts_with("http"))
+            .take(max)
+            .map(str::to_string)
+            .collect()
+    }).unwrap_or_default()
+}
+
 
 /// True when a results page is actually a bot/captcha challenge rather than results.
 /// Covers Yandex SmartCaptcha, Google `/sorry`, and generic reCAPTCHA/hCaptcha/Cloudflare.
@@ -1982,6 +1955,13 @@ mod tests {
         assert!(source_enabled(&Some(vec![]), "bing"));
         assert!(source_enabled(&Some(vec!["bing".into(), "ddg".into()]), "BING"));
         assert!(!source_enabled(&Some(vec!["ddg".into()]), "bing"));
+    }
+
+    #[test]
+    fn parse_ddg_results_keeps_http_images_up_to_max() {
+        let body = r#"{"results":[{"image":"https://a/1.jpg"},{"image":"data:x"},{"image":"https://a/2.jpg"},{"image":"https://a/3.jpg"}]}"#;
+        assert_eq!(parse_ddg_results(body, 2), vec!["https://a/1.jpg", "https://a/2.jpg"]);
+        assert!(parse_ddg_results("HTTP 403", 5).is_empty());
     }
 
     #[test]

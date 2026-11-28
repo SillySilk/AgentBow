@@ -534,6 +534,17 @@ impl ControlledBrowser {
 
     /// Return tab `tab`'s raw HTML without navigating (used to poll while the user
     /// solves a captcha in that engine's tab).
+    /// Run `js` in the named tab and return its result as a string (awaits a
+    /// returned promise). Requests it makes go out as that page's own requests.
+    pub async fn eval_in(&self, tab: &str, js: &str) -> Result<String> {
+        let page = self.named_page(tab).await?;
+        let r = with_deadline("eval", STEP_TIMEOUT, async {
+            page.evaluate(js.to_string()).await.map_err(|e| anyhow!("eval: {}", e))
+        })
+        .await?;
+        r.into_value::<String>().map_err(|e| anyhow!("eval result: {}", e))
+    }
+
     pub async fn raw_html_in(&self, tab: &str) -> Result<String> {
         let page = self.named_page(tab).await?;
         page.content().await.map_err(|e| anyhow!("content: {}", e))

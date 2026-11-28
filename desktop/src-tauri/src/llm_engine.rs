@@ -377,6 +377,7 @@ impl LlmEngine {
         }
     }
 
+    #[cfg(test)]
     pub fn is_external(&self) -> bool { self.external.is_some() }
 
     /// Ask the shared engine which model is loaded. llama-server's router lists every
