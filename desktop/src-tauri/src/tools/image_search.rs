@@ -486,6 +486,9 @@ pub struct ScrapeTuning {
     /// Measured from the downloaded bytes, so thumbnails an engine advertised as
     /// full-size are caught too.
     pub min_side: u32,
+    /// Vision gate: also reject images showing anyone besides the subject. Off by
+    /// default, since other cast members in a shot can help anchor a style set.
+    pub single_subject: bool,
 }
 
 /// Resolved vision-gate settings (prompt already query-interpolated).
@@ -497,7 +500,13 @@ pub struct VerifyConfig {
 }
 
 /// Default judging prompt for the vision gate, with the query interpolated in.
-fn default_verify_prompt(query: &str) -> String {
+fn default_verify_prompt(query: &str, single_subject: bool) -> String {
+    let only = if single_subject {
+        "4. Only the subject — reject the image if any other person is visible, even partly \
+         or in the background.\n"
+    } else {
+        ""
+    };
     format!(
         "You are curating image-search results for the query: \"{query}\".\n\
          Judge this single image on three things:\n\
@@ -507,6 +516,7 @@ fn default_verify_prompt(query: &str) -> String {
          upscaled thumbnails.\n\
          3. Cleanliness — reject watermarks, logos, collages or grids of multiple images, \
          screenshots with UI chrome, and heavy text overlays.\n\
+         {only}\
          Respond with ONLY a one-line JSON object: {{\"keep\": true or false, \"reason\": \"short reason\"}}."
     )
 }
@@ -640,7 +650,7 @@ pub async fn image_download(
     let verify_cfg = if tuning.verify && tuning.vision {
         let prompt = tuning.vision_prompt.clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| default_verify_prompt(query));
+            .unwrap_or_else(|| default_verify_prompt(query, tuning.single_subject));
         log.push(format!("Vision-QA gate ON (model: {})", tuning.llm_model));
         Some(VerifyConfig {
             prompt,
@@ -1962,6 +1972,14 @@ mod tests {
         let body = r#"{"results":[{"image":"https://a/1.jpg"},{"image":"data:x"},{"image":"https://a/2.jpg"},{"image":"https://a/3.jpg"}]}"#;
         assert_eq!(parse_ddg_results(body, 2), vec!["https://a/1.jpg", "https://a/2.jpg"]);
         assert!(parse_ddg_results("HTTP 403", 5).is_empty());
+    }
+
+    #[test]
+    fn single_subject_adds_the_only_the_subject_rule() {
+        assert!(!default_verify_prompt("Carol Brady", false).contains("Only the subject"));
+        let p = default_verify_prompt("Carol Brady", true);
+        assert!(p.contains("Only the subject"));
+        assert!(p.contains("\"keep\""), "the answer format must survive");
     }
 
     #[test]

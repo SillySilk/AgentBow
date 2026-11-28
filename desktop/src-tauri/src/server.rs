@@ -43,6 +43,8 @@ enum InboundMsg {
         #[serde(default)] category: Option<String>,
         /// Reject images whose shorter side is under this many pixels. 0 ⇒ off.
         #[serde(default = "default_min_side")] min_side: u32,
+        /// Vision gate: also reject images where anyone besides the subject appears.
+        #[serde(default)] single_subject: bool,
     },
     BrowserOpen { url: String },
     PageScrapeRequest { count: u32, dest_dir: String, #[serde(default)] scrolls: u32 },
@@ -254,7 +256,7 @@ pub async fn run_ws(
                         scrape_cancel.store(true, Ordering::Relaxed);
                     }
 
-                    InboundMsg::ScrapeRequest { query, count, dest_dir, sources, delay_ms, verify, vision_prompt, bin, dedupe, category, min_side } => {
+                    InboundMsg::ScrapeRequest { query, count, dest_dir, sources, delay_ms, verify, vision_prompt, bin, dedupe, category, min_side, single_subject } => {
                         if !authenticated {
                             send_json(&out_tx, json!({"type":"error","code":"unauthenticated","message":"Must authenticate first"})).await;
                             continue;
@@ -314,6 +316,7 @@ pub async fn run_ws(
                             // Guard against a client asking for something no image
                             // can satisfy; 0 stays "off".
                             min_side: min_side.min(8192),
+                            single_subject,
                         };
                         let out_tx = out_tx.clone();
                         let cb = controlled_browser.clone();
