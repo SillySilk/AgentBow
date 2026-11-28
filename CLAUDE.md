@@ -2,7 +2,7 @@
 
 ## ⚡ FIRST THING EVERY SESSION: scan for agentic-app advancements
 
-This is an **agentic AI app** in a fast-moving category — the state of the art
+Bow is the image toolbox of an **agentic AI app** (George) in a fast-moving category — the state of the art
 shifts almost daily. **Before doing substantive work in this repo, run a web
 search for the latest advancements, techniques, and tooling** relevant to Bow,
 then briefly summarize anything new and actionable for the user before starting.
@@ -37,59 +37,60 @@ with the requested work.
 
 ## What Bow is
 
-A standalone, local, privacy-respecting AI agent for Windows. One Rust binary
-(`bow-desktop`) serves a built-in React web UI and runs all agent logic on
-`http://127.0.0.1:9357` (axum server + WebSocket + system tray). Bow **runs its
-own inference**: it spawns a bundled llama.cpp **`llama-server`** child process
-against a GGUF you pick from `BOW_MODELS_DIR` and talks to it over its
-OpenAI-compatible API — **no external app to launch, no cloud/Anthropic API
-calls**. Launched via `bow.bat`; stopped via `kill-bow.bat`.
+**George's image toolbox.** Since 2026-11-28 Bow is not a standalone agent: it
+is the image helper for George (C:\AI\George), which calls its tools through
+George's `bow-images` add-on (`addons/bow-images.mjs` in the George repo).
+George's model does the thinking; Bow does image work:
 
-Product focus is a dedicated **image scraper/downloader + curation** tool; the
-general AI agent is secondary.
+- **search & download** from four engines (Yandex, Bing, Brave, DuckDuckGo) in a
+  real browser, with a size floor, de-duplication and a vision photo check
+- **page grab**: every image on one web page
+- **tools**: `image_verify`, `image_dedupe`, `image_stats`, `image_resize`,
+  `image_autotag` (LoRA captions)
+- **the picking page** (`http://127.0.0.1:9357`): review a downloaded set,
+  delete misses, cull duplicates
+
+Bow runs **no model of its own**: vision requests go to the shared engine run
+by Engine Manager (`BOW_ENGINE_URL`, normally `http://127.0.0.1:8090`). George
+starts Bow headless when a tool is needed (`BOW_NO_BROWSER=1`), and Bow exits
+after `BOW_IDLE_EXIT_SECS` with nothing to do. One Rust binary (`bow-desktop`):
+axum REST + WebSocket + tray icon.
 
 ## Layout
 
-- `desktop/src-tauri/` — the Rust brain: streaming agent loop (planning,
-  self-verification, Reflexion, observation masking, parallel tool dispatch),
-  SQLite/FTS5 episodic memory, axum REST + WebSocket, tray icon. (Tauri itself
-  is removed; the directory name is legacy.)
-- `desktop/src-tauri/src/llm_engine.rs` — the **only** owner of the
-  `llama-server` child process: GGUF catalog scan, quant enforcement, mmproj
-  vision pairing, spawn/health/stop.
-- `desktop/webapp/` — React/TypeScript UI, built to `desktop/webapp/dist` and
-  served by the backend. `SettingsPanel.tsx` drives the engine (`/api/engine`,
-  `/api/models`).
-- `desktop/.env` — secrets/config (`BOW_SECRET`, `BOW_MODELS_DIR`,
-  `BOW_CTX_SIZE`, `BOW_WORKSPACE`, etc.).
-- `get-llama.ps1` — downloads the pinned llama.cpp build into
-  `desktop/src-tauri/bin/llama/` (CUDA if `nvidia-smi` present, else CPU).
-  Idempotent; called by `bow.bat`. The binaries are **not** vendored into git.
-- `bow.bat` / `kill-bow.bat` — launch / stop (kept in repo root by convention).
+- `desktop/src-tauri/src/` — the Rust backend (Tauri itself is gone; the
+  directory name is legacy):
+  - `tools/mod.rs` — the tools offered to George (`GET /api/tools`,
+    `POST /api/tools/call` with the `x-bow-token` header; `bow-desktop
+    --list-tools` prints the list without starting anything)
+  - `tools/image_search.rs` — search engines, downloads, photo check
+  - `tools/controlled_browser.rs` — the scrape browser (Edge/Chrome, own profile)
+  - `tools/image_curate.rs` — dedupe, stats, resize
+  - `server.rs` — WebSocket: `scrape_request`, `page_scrape_request`,
+    `stop_scrape`, with progress events
+  - `llm_engine.rs` — asks the shared engine which model is loaded
+  - `idle.rs` — idle exit; `web_api.rs` — the picking page's endpoints
+- `desktop/webapp/` — the picking page (React/TypeScript), built to
+  `desktop/webapp/dist` and served by the backend.
+- `desktop/.env` — `BOW_SECRET`, `BOW_WS_PORT`, `BOW_WORKSPACE`,
+  `BOW_ENGINE_URL` (all required).
+- `bow.bat` / `kill-bow.bat` — build-and-open the picking page / stop Bow (repo
+  root by convention).
 
 ## Commands
 
-Run from `desktop/` (verified in `desktop/package.json`):
-- `npm run dev` — Vite dev server for the webapp
-- `npm run build` — `tsc && vite build`, compiles + bundles to `desktop/webapp/dist`
-- `npm run preview` — preview the production build
-
-No lint/test script is defined in `package.json`. `package.json` also lists
-`@tauri-apps/api`/`@tauri-apps/cli` as devDependencies and a `"tauri"` script —
-these are vestigial leftovers from before Tauri was removed and are unused; the
-Rust side has no `tauri` crate dependency and no `tauri::` calls (verified in
-`desktop/src-tauri/Cargo.toml` and `src/`). Don't mistake their presence for
-Tauri still being active.
+- `bow.bat` — build web page + backend, open the picking page
+- `desktop/webapp`: `npm run build`, `npm test` (vitest), `npm run lint`
+- `desktop/src-tauri`: `cargo test`, `cargo build`
 
 ## Working agreements
 
-- Local LLM only — never reintroduce Anthropic/cloud model calls, and never
-  reintroduce the LM Studio dependency (removed 2026-07-02; Bow owns its own
-  `llama-server`).
-- Only **quantized** GGUFs are loadable; F16/BF16/F32 weights are listed but
-  refused. `mmproj-*.gguf` siblings are what make a model vision-capable.
+- Local models only — never reintroduce Anthropic/cloud model calls. Bow never
+  starts, loads or stops a model; the engine is Engine Manager's.
+- Don't add tools George already has (files, shell, web search, browser
+  control, planning/memory): Bow keeps only the best tool for each image job.
 - Fix compiler/linter warnings even when non-fatal.
-- Shell execution by the agent must stay silent (no popup window).
+- Helper processes must stay silent (no popup window).
 - Commit only when explicitly asked — **except**: at the end of any redesign
   task (a visual/UI rebrand or restyling pass), commit the finished work
   locally and push to `origin master` without asking first. This exception is

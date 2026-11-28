@@ -141,6 +141,13 @@ fn log_dir() -> PathBuf {
 }
 
 pub fn run() {
+    // `bow-desktop --list-tools`: print the tools Bow offers (MCP shape) and exit,
+    // without starting anything. George's add-on reads its tool list this way, so
+    // opening George doesn't start Bow.
+    if std::env::args().any(|a| a == "--list-tools") {
+        println!("{}", crate::http::tools_json());
+        return;
+    }
     // Bow's own log. Until now tracing went only to stdout, and in a debug build
     // launched by bow.bat that stdout is a console window that disappears with the
     // process -- so when Bow died mid-scrape there was nothing left to say why.
@@ -182,7 +189,6 @@ pub fn run() {
         }
     };
     let ws_port = config.ws_port;
-    let workspace = config.workspace_root.to_string_lossy().to_string();
     info!("Bow starting — http://127.0.0.1:{}", ws_port);
 
     let app_state = AppState::new(config.clone());
@@ -215,42 +221,17 @@ pub fn run() {
     let server_state = app_state.clone();
     let dir = web_dir();
     rt.spawn(async move {
-        // MUST run inside the async runtime: load_in_background spawns a task.
-        let mcp = crate::tools::mcp::McpManager::load_in_background(workspace.clone());
-        let router = crate::http::build_router(server_state, mcp, dir);
+        let router = crate::http::build_router(server_state, dir);
         if let Err(e) = axum::serve(listener, router).await {
             fatal_config_box(&format!("Bow HTTP server error:\n\n{}", e));
             std::process::exit(1);
         }
     });
 
-    // Auto-load the last-used model (engine.json), if it still exists — never when
-    // a shared engine is in use, or two copies of a model would fill the card.
-    if config.engine_url.is_none() {
-        let engine = app_state.llm_engine.clone();
-        let ctx = config.ctx_size;
-        let models_dir = config.models_dir.clone();
-        rt.spawn(async move {
-            let p = crate::llm_engine::load_persist(&crate::llm_engine::persist_path());
-            if let Some(path) = p.model_path {
-                if path.exists() {
-                    if let Some(entry) = crate::llm_engine::scan_models(&models_dir)
-                        .into_iter().find(|m| m.path == path)
-                    {
-                        if let Err(e) = engine.load(entry, ctx).await {
-                            tracing::warn!("auto-load failed: {}", e);
-                        }
-                    }
-                }
-            }
-        });
-    }
-
     // BOW_IDLE_EXIT_SECS: exit once nothing has used Bow for that long (no open
     // connection, no running scrape), closing the scrape browser first. Lets an
     // agent add-on start Bow on demand without it staying in memory.
     if let Some(secs) = crate::idle::exit_after() {
-        let engine = app_state.llm_engine.clone();
         let browser = app_state.controlled_browser.clone();
         crate::idle::touch();
         let port_file = port_file.clone();
@@ -260,7 +241,6 @@ pub fn run() {
                 if crate::idle::idle_for().map_or(false, |i| i >= secs) {
                     info!("idle for {}s — closing the browser and exiting", secs);
                     browser.close().await;
-                    engine.stop().await;
                     // The port is no longer ours; don't leave it advertised.
                     if let Some(path) = &port_file {
                         let _ = std::fs::remove_file(path);
@@ -330,8 +310,8 @@ pub fn run() {
                     .arg(r"C:\AI\Apps\agent Bow\desktop\.env")
                     .spawn();
             } else if ev.id == quit_i.id() {
-                info!("Quit requested — stopping local LLM engine before exit");
-                rt.block_on(quit_state.llm_engine.stop());
+                info!("Quit requested — closing the scrape browser before exit");
+                rt.block_on(quit_state.controlled_browser.close());
                 std::process::exit(0);
             }
         }

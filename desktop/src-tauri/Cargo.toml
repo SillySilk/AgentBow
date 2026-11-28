@@ -20,14 +20,10 @@ futures-util = "0.3"
 dotenvy = "0.15"
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
-socket2 = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rusqlite = { version = "0.31", features = ["bundled"] }
 urlencoding = "2"
-rmcp = { version = "1.7", features = ["client", "transport-child-process"] }
 base64 = "0.22"
-dom_smoothie = "0.18"
 image = { version = "0.25", features = ["png"] }
 image_hasher = "3.1"
 axum = { version = "0.7", features = ["ws"] }
@@ -38,8 +34,3 @@ tao = "0.30"
 chromiumoxide = "0.9.1"
 url = "2"
 winreg = "0.56.0"
-
-# Job objects: the OS-enforced guarantee that llama-server dies with Bow, covering
-# the exits that skip Rust cleanup (process::exit, abort, taskkill, console close).
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }

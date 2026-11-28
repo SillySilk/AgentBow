@@ -1,9 +1,8 @@
 @echo off
 REM ── Stop any running Bow instance and free its port (default 9357) ──
 echo Stopping Bow...
-REM /T kills the whole tree; the extra kill reaps any llama-server orphaned by a prior run.
+REM /T kills the whole tree. Never llama-server: the engine is Engine Manager's, not Bow's.
 taskkill /F /T /IM bow-desktop.exe >nul 2>&1
-taskkill /F /IM llama-server.exe >nul 2>&1
 REM Defensive: also free anything still LISTENING on 9357.
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":9357" ^| findstr "LISTENING"') do taskkill /F /PID %%a >nul 2>&1
 REM The scraper browser is an Edge child on Bow's own profile; /T misses it once Bow itself is gone,

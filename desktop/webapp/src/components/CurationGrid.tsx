@@ -1,6 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
 import { RotateCw } from "lucide-react";
-import { useStore } from "../store";
 import type { ImageItem, Slot } from "../api";
 import { listImages, listSlots, thumbUrl, deleteImages, dedupe, openFolder } from "../api";
 import Button from "./ui/Button";
@@ -15,11 +14,10 @@ function slotLabel(s: Slot): string {
   return /^\d+$/.test(s.name) ? `VAULT ${s.name} · ${s.count}` : `${s.name.toUpperCase()} · ${s.count}`;
 }
 
-export default function CurationGrid() {
-  const baseDir = useStore((s) => s.lastDestDir);
-  const dir = useStore((s) => s.workingSlotDir);
-  const setWorkingSlot = useStore((s) => s.setWorkingSlot);
-  const finished = useStore((s) => s.scrape.finished);
+/** The picking grid for one image set: its numbered folders (one per
+ * download run) along the top, the chosen folder's images below. */
+export default function CurationGrid({ baseDir }: { baseDir: string }) {
+  const [dir, setWorkingSlot] = useState("");
   const [items, setItems] = useState<ImageItem[]>([]);
   const [slots, setSlots] = useState<Slot[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -35,15 +33,13 @@ export default function CurationGrid() {
     if (!baseDir) return;
     const next = await listSlots(baseDir);
     setSlots(next);
+    // Show the newest run's folder unless one is already chosen in this set.
+    setWorkingSlot((cur) => (cur && next.some((s) => s.path === cur) ? cur : next.length ? next[next.length - 1].path : ""));
   }, [baseDir]);
 
   // Reload the previewed slot whenever it changes. State is set from the promise
   // callback, never synchronously in the effect (react-hooks/set-state-in-effect).
   useEffect(() => { Promise.resolve().then(refresh); }, [refresh]);
-  // Reload images + the slot list when a scrape finishes.
-  useEffect(() => {
-    if (finished) Promise.resolve().then(() => { refresh(); refreshSlots(); });
-  }, [finished, refresh, refreshSlots]);
   // Populate the slot list on first mount once we know the base dir.
   useEffect(() => { Promise.resolve().then(refreshSlots); }, [refreshSlots]);
 

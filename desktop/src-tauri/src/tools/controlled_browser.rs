@@ -63,9 +63,8 @@ pub fn chrome_executable() -> Option<PathBuf> {
 }
 
 use anyhow::{anyhow, Result};
-use base64::Engine as _;
 use chromiumoxide::cdp::browser_protocol::network::{
-    CookieParam, DeleteCookiesParams, GetCookiesParams,
+    CookieParam, GetCookiesParams,
 };
 use chromiumoxide::{Browser, BrowserConfig, Page};
 use futures_util::StreamExt;
@@ -74,7 +73,6 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::tools::recipe::Candidate;
 
 /// Run one browser step with a hard deadline, naming the step in the error.
 ///
@@ -147,48 +145,6 @@ pub(crate) async fn with_deadline<T>(
         Ok(r) => r,
         Err(_) => Err(anyhow!("{} timed out after {:.0?}", step, limit)),
     }
-}
-
-/// Raw shape the page-extraction JS returns (URLs not yet absolutized).
-#[derive(serde::Deserialize)]
-pub struct RawCandidate {
-    pub preview_url: String,
-    pub href: Option<String>,
-    pub selector: String,
-    #[serde(default)]
-    pub w: u32,
-    #[serde(default)]
-    pub h: u32,
-}
-
-/// Absolutize preview_url/href against `base`, drop `data:`/non-http previews,
-/// and assign stable ids. Pure & unit-tested.
-pub fn resolve_candidate_urls(raw: Vec<RawCandidate>, base: &str) -> Vec<Candidate> {
-    let base_url = Url::parse(base).ok();
-    let abs = |s: &str| -> Option<String> {
-        let s = s.trim();
-        if s.is_empty() || s.starts_with("data:") {
-            return None;
-        }
-        if s.starts_with("http") {
-            return Some(s.to_string());
-        }
-        base_url.as_ref().and_then(|b| b.join(s).ok()).map(|u| u.to_string())
-    };
-    let mut out = Vec::new();
-    for r in raw {
-        let Some(preview_url) = abs(&r.preview_url) else { continue };
-        let href = r.href.as_deref().and_then(abs);
-        out.push(Candidate {
-            id: out.len(),
-            preview_url,
-            href,
-            selector: r.selector,
-            w: r.w,
-            h: r.h,
-        });
-    }
-    out
 }
 
 struct BrowserState {
@@ -550,45 +506,6 @@ impl ControlledBrowser {
         page.content().await.map_err(|e| anyhow!("content: {}", e))
     }
 
-    /// Return the current page's `{ url, title }`.
-    pub async fn get_url(&self) -> Result<Value> {
-        self.with_page(|page| async move {
-            let url = page.url().await.ok().flatten().unwrap_or_default();
-            let title = page.get_title().await.ok().flatten().unwrap_or_default();
-            Ok(json!({ "url": url, "title": title }))
-        })
-        .await
-    }
-
-    /// Read the current page in `mode` ("text" | "html" | "links").
-    /// HTML is distilled; text is distilled + truncated; links is a JSON array.
-    pub async fn read_page(&self, mode: &str) -> Result<Value> {
-        let mode = mode.to_string();
-        self.with_page(|page| async move {
-            let url = page.url().await.ok().flatten().unwrap_or_default();
-            let title = page.get_title().await.ok().flatten().unwrap_or_default();
-            let html = page.content().await.map_err(|e| anyhow!("content: {}", e))?;
-            let content = match mode.as_str() {
-                "html" => crate::util::distill_html(&html),
-                "links" => {
-                    let expr = "JSON.stringify(Array.from(document.querySelectorAll('a[href]')).map(a=>({text:a.innerText.trim().slice(0,100),href:a.href})).filter(l=>l.text&&l.href))".to_string();
-                    let v: Value = page
-                        .evaluate(expr)
-                        .await
-                        .ok()
-                        .and_then(|r| r.into_value().ok())
-                        .unwrap_or(Value::Null);
-                    v.as_str()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| v.to_string())
-                }
-                _ => crate::util::truncate_text(&crate::util::distill_html(&html), 8000),
-            };
-            Ok(json!({ "url": url, "title": title, "content": content }))
-        })
-        .await
-    }
-
     /// Scroll the page: "top", "bottom", "up", "down", or a CSS selector.
     pub async fn scroll(&self, target: &str, pixels: i64) -> Result<Value> {
         let target_label = target.to_string();
@@ -644,273 +561,6 @@ impl ControlledBrowser {
         .await
     }
 
-    /// Extract structured candidates (img + wrapping link) from the live page,
-    /// reading lazy attributes and recording each repeating unit's CSS path.
-    /// Used by the "Case the gallery" guided-grab flow.
-    pub async fn extract_candidates(&self) -> Result<Vec<Candidate>> {
-        self.ensure_launched(false).await?;
-        self.with_page(|page| async move {
-            let base = page.url().await.ok().flatten().unwrap_or_default();
-            let expr = r#"
-                JSON.stringify((() => {
-                  function cssPath(el) {
-                    const parts = [];
-                    while (el && el.nodeType === 1 && parts.length < 8) {
-                      let seg = el.tagName.toLowerCase();
-                      if (el.id) { parts.unshift(seg + '#' + el.id); break; }
-                      const p = el.parentElement;
-                      if (p) {
-                        const same = Array.from(p.children).filter(c => c.tagName === el.tagName);
-                        if (same.length > 1) seg += ':nth-of-type(' + (same.indexOf(el) + 1) + ')';
-                      }
-                      parts.unshift(seg);
-                      el = el.parentElement;
-                    }
-                    return parts.join(' > ');
-                  }
-                  function pick(im) {
-                    return im.getAttribute('data-src') || im.getAttribute('data-original')
-                      || im.getAttribute('data-lazy') || im.currentSrc || im.src
-                      || (im.srcset ? im.srcset.split(',')[0].trim().split(' ')[0] : '');
-                  }
-                  const out = [];
-                  document.querySelectorAll('img').forEach(im => {
-                    const preview = pick(im);
-                    if (!preview) return;
-                    const a = im.closest('a[href]');
-                    const unit = a || im;
-                    out.push({ preview_url: preview, href: a ? a.href : null,
-                      selector: cssPath(unit), w: im.naturalWidth || im.width || 0, h: im.naturalHeight || im.height || 0 });
-                  });
-                  return out;
-                })())
-            "#
-            .to_string();
-            let raw: Value = page
-                .evaluate(expr)
-                .await
-                .ok()
-                .and_then(|r| r.into_value().ok())
-                .unwrap_or(Value::Null);
-            let list: Vec<RawCandidate> = raw
-                .as_str()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
-            Ok(resolve_candidate_urls(list, &base))
-        })
-        .await
-    }
-
-    /// Click the first element matching `selector`.
-    pub async fn click(&self, selector: &str) -> Result<Value> {
-        let sel = selector.to_string();
-        self.with_page(|page| async move {
-            let el = page
-                .find_element(&sel)
-                .await
-                .map_err(|_| anyhow!("Element not found: {}", sel))?;
-            el.click().await.map_err(|e| anyhow!("click: {}", e))?;
-            Ok(json!(format!("Clicked: {}", sel)))
-        })
-        .await
-    }
-
-    /// Focus the first element matching `selector`, type `value`, and optionally
-    /// press Enter to submit.
-    pub async fn fill(&self, selector: &str, value: &str, submit: bool) -> Result<Value> {
-        let (sel, val) = (selector.to_string(), value.to_string());
-        self.with_page(|page| async move {
-            let el = page
-                .find_element(&sel)
-                .await
-                .map_err(|_| anyhow!("Element not found: {}", sel))?;
-            el.click().await.ok();
-            el.type_str(&val)
-                .await
-                .map_err(|e| anyhow!("type: {}", e))?;
-            if submit {
-                el.press_key("Enter").await.ok();
-            }
-            Ok(json!(format!("Filled: {}", sel)))
-        })
-        .await
-    }
-
-    /// Evaluate arbitrary JavaScript in the page and return its JSON result.
-    pub async fn exec_js(&self, js: &str) -> Result<Value> {
-        let js = js.to_string();
-        self.with_page(|page| async move {
-            let r = page.evaluate(js).await.map_err(|e| anyhow!("eval: {}", e))?;
-            Ok(r.into_value::<Value>().unwrap_or(Value::Null))
-        })
-        .await
-    }
-
-    /// Capture a PNG screenshot of the current page. Returns the same
-    /// image+text content-array shape the old BrowserBridge produced so it can
-    /// be embedded directly into a `tool_result` content field.
-    pub async fn screenshot(&self) -> Result<Value> {
-        self.with_page(|page| async move {
-            let bytes = page
-                .screenshot(chromiumoxide::page::ScreenshotParams::builder().build())
-                .await
-                .map_err(|e| anyhow!("screenshot: {}", e))?;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            Ok(json!([
-                {
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": "image/png",
-                        "data": b64
-                    }
-                },
-                {
-                    "type": "text",
-                    "text": "Screenshot of current browser tab."
-                }
-            ]))
-        })
-        .await
-    }
-
-    /// Navigate back in history. chromiumoxide 0.9.1 has no native history API,
-    /// so this is driven via `history.back()` (see report for the adaptation).
-    pub async fn back(&self) -> Result<Value> {
-        self.with_page(|page| async move {
-            page.evaluate("history.back()")
-                .await
-                .map_err(|e| anyhow!("back: {}", e))?;
-            await_load(&page).await;
-            let url = page.url().await.ok().flatten().unwrap_or_default();
-            let title = page.get_title().await.ok().flatten().unwrap_or_default();
-            Ok(json!({ "url": url, "title": title }))
-        })
-        .await
-    }
-
-    /// Navigate forward in history (driven via `history.forward()`).
-    pub async fn forward(&self) -> Result<Value> {
-        self.with_page(|page| async move {
-            page.evaluate("history.forward()")
-                .await
-                .map_err(|e| anyhow!("forward: {}", e))?;
-            await_load(&page).await;
-            let url = page.url().await.ok().flatten().unwrap_or_default();
-            let title = page.get_title().await.ok().flatten().unwrap_or_default();
-            Ok(json!({ "url": url, "title": title }))
-        })
-        .await
-    }
-
-    /// Reload the current page. chromiumoxide 0.9.1's `reload()` takes no
-    /// cache-bypass flag, so `_bypass` is accepted for signature parity only.
-    pub async fn reload(&self, _bypass: bool) -> Result<Value> {
-        self.with_page(|page| async move {
-            page.reload().await.map_err(|e| anyhow!("reload: {}", e))?;
-            let url = page.url().await.ok().flatten().unwrap_or_default();
-            let title = page.get_title().await.ok().flatten().unwrap_or_default();
-            Ok(json!({ "url": url, "title": title }))
-        })
-        .await
-    }
-
-    /// Return cookies for the current page as a JSON array. chromiumoxide's
-    /// `get_cookies` is scoped to the tab's current URL, so `_url` is accepted
-    /// for signature parity only.
-    pub async fn get_cookies(&self, _url: &str) -> Result<Value> {
-        self.with_page(|page| async move {
-            let cookies = page
-                .get_cookies()
-                .await
-                .map_err(|e| anyhow!("get_cookies: {}", e))?;
-            Ok(serde_json::to_value(cookies).unwrap_or(Value::Null))
-        })
-        .await
-    }
-
-    /// Set a single cookie from a JSON object matching CDP's `CookieParam`
-    /// (`{ name, value, url?, domain?, path?, ... }`).
-    pub async fn set_cookie(&self, params: &Value) -> Result<Value> {
-        let cookie: CookieParam = serde_json::from_value(params.clone())
-            .map_err(|e| anyhow!("set_cookie: invalid cookie params: {}", e))?;
-        self.with_page(|page| async move {
-            page.set_cookie(cookie)
-                .await
-                .map_err(|e| anyhow!("set_cookie: {}", e))?;
-            Ok(json!("Cookie set"))
-        })
-        .await
-    }
-
-    /// Delete cookies for `url`. If `name` is given, only that cookie is
-    /// removed; otherwise every cookie scoped to the current page is removed.
-    pub async fn delete_cookies(&self, url: &str, name: Option<&str>) -> Result<Value> {
-        let url = url.to_string();
-        let name = name.map(|s| s.to_string());
-        self.with_page(|page| async move {
-            let targets: Vec<DeleteCookiesParams> = match name {
-                Some(n) => vec![DeleteCookiesParams::builder()
-                    .name(n)
-                    .url(url)
-                    .build()
-                    .map_err(|e| anyhow!("delete_cookies: {}", e))?],
-                None => {
-                    let existing = page
-                        .get_cookies()
-                        .await
-                        .map_err(|e| anyhow!("delete_cookies: {}", e))?;
-                    existing
-                        .into_iter()
-                        .map(|c| {
-                            DeleteCookiesParams::builder()
-                                .name(c.name)
-                                .url(url.clone())
-                                .build()
-                                .map_err(|e| anyhow!("delete_cookies: {}", e))
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                }
-            };
-            let count = targets.len();
-            if !targets.is_empty() {
-                page.delete_cookies(targets)
-                    .await
-                    .map_err(|e| anyhow!("delete_cookies: {}", e))?;
-            }
-            Ok(json!(format!("Deleted {} cookie(s)", count)))
-        })
-        .await
-    }
-
-    /// Capture a screenshot + distilled page text in one call (same shape the
-    /// old BrowserBridge returned).
-    pub async fn analyze_page(&self) -> Result<Value> {
-        let (shot, page) = tokio::join!(self.screenshot(), self.read_page("text"));
-        let b64 = shot.ok().and_then(|v| {
-            v.as_array()?
-                .first()?
-                .get("source")?
-                .get("data")?
-                .as_str()
-                .map(|s| s.to_string())
-        });
-        let (url, title, text): (String, String, String) = match page {
-            Ok(v) => (
-                v["url"].as_str().unwrap_or("").to_string(),
-                v["title"].as_str().unwrap_or("").to_string(),
-                v["content"].as_str().unwrap_or("").to_string(),
-            ),
-            Err(_) => (String::new(), String::new(), String::new()),
-        };
-        let mut out = json!({ "url": url, "title": title, "text_content": text });
-        if let Some(b) = b64 {
-            out["screenshot_base64"] = json!(b);
-            out["screenshot_note"] =
-                json!("PNG screenshot available if your model supports vision.");
-        }
-        Ok(out)
-    }
 }
 
 const IMG_EXTS: &[&str] = &[
@@ -919,6 +569,25 @@ const IMG_EXTS: &[&str] = &[
 
 /// Resolve relative URLs against `base`, drop `data:`/non-image URLs, and
 /// dedupe — keeping only `http(s)` image-looking URLs. Pure & unit-tested.
+/// MediaWiki thumbnails (Wikimedia Commons, Wikipedia and other wikis) live at
+/// `.../thumb/<a>/<ab>/<Name>/<N>px-<Name>`; the full-size original is
+/// `.../<a>/<ab>/<Name>`. Gallery pages only show the thumbnails, which are far
+/// below a training set's minimum size.
+fn mediawiki_original(url: &str) -> Option<String> {
+    // Drop tracking parameters (?utm_source=...), and Wikimedia's thumbnail-only
+    // host serves no originals: those live on upload.wikimedia.org.
+    let url = url.split('?').next().unwrap_or(url).replacen("//thumb.wikimedia.org/", "//upload.wikimedia.org/", 1);
+    let (head, rest) = url.split_once("/thumb/")?;
+    let mut parts: Vec<&str> = rest.split('/').collect();
+    let last = parts.pop()?;
+    let name = *parts.last()?;
+    let px = last.split_once("px-")?;
+    if parts.len() < 3 || !px.0.chars().all(|c| c.is_ascii_digit()) || px.0.is_empty() || !last.ends_with(name) {
+        return None;
+    }
+    Some(format!("{}/{}", head, parts.join("/")))
+}
+
 pub fn normalize_image_urls(raw: Vec<String>, base: &str) -> Vec<String> {
     let base_url = Url::parse(base).ok();
     let mut seen = std::collections::HashSet::new();
@@ -938,6 +607,12 @@ pub fn normalize_image_urls(raw: Vec<String>, base: &str) -> Vec<String> {
         } else {
             continue;
         };
+        // A MediaWiki page about a file ("/wiki/File:X.jpg") ends in an image
+        // extension but is a web page, not the image.
+        if abs.contains("/wiki/") {
+            continue;
+        }
+        let abs = mediawiki_original(&abs).unwrap_or(abs);
         let lower = abs.split('?').next().unwrap_or(&abs).to_lowercase();
         let last_seg = lower.rsplit('/').next().unwrap_or("");
         let has_ext = last_seg.contains('.');
@@ -1028,19 +703,32 @@ mod tests {
     }
 
     #[test]
-    fn resolve_candidate_urls_absolutizes_and_assigns_ids() {
+    fn mediawiki_thumbnails_become_originals_and_file_pages_are_dropped() {
         let raw = vec![
-            RawCandidate { preview_url: "/img/a".into(), href: Some("/p/1".into()), selector: "div > a:nth-of-type(1) > img".into(), w: 100, h: 90 },
-            RawCandidate { preview_url: "data:image/png;base64,xx".into(), href: None, selector: "img".into(), w: 1, h: 1 }, // dropped
-            RawCandidate { preview_url: "https://cdn.e.com/x".into(), href: None, selector: "img:nth-of-type(2)".into(), w: 50, h: 50 },
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9f/Brady_Bunch_1973.JPG/250px-Brady_Bunch_1973.JPG".into(),
+            "https://commons.wikimedia.org/wiki/File:Brady_Bunch_1973.JPG".into(),
+            "https://upload.wikimedia.org/wikipedia/commons/e/e5/Eve_Plumb.jpg".into(),
         ];
-        let out = resolve_candidate_urls(raw, "https://e.com/gallery/");
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].id, 0);
-        assert_eq!(out[0].preview_url, "https://e.com/img/a");
-        assert_eq!(out[0].href.as_deref(), Some("https://e.com/p/1"));
-        assert_eq!(out[1].id, 1);
-        assert_eq!(out[1].preview_url, "https://cdn.e.com/x");
+        let out = normalize_image_urls(raw, "https://commons.wikimedia.org/wiki/Category:X");
+        assert_eq!(out, vec![
+            "https://upload.wikimedia.org/wikipedia/commons/9/9f/Brady_Bunch_1973.JPG".to_string(),
+            "https://upload.wikimedia.org/wikipedia/commons/e/e5/Eve_Plumb.jpg".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn wikimedia_thumbnail_host_and_tracking_parameters_are_handled() {
+        let u = "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/99/Marcia%2C_Marcia%2C_Marcia.png/250px-Marcia%2C_Marcia%2C_Marcia.png?utm_source=commons.wikimedia.org&utm_campaign=gallery";
+        assert_eq!(mediawiki_original(u).as_deref(),
+                   Some("https://upload.wikimedia.org/wikipedia/commons/9/99/Marcia%2C_Marcia%2C_Marcia.png"));
+        // An SVG icon's PNG rendering has no raster original: leave it (it is tiny and gets skipped).
+        assert_eq!(mediawiki_original("https://upload.wikimedia.org/wikipedia/commons/thumb/d/d7/Seal.svg/40px-Seal.svg.png"), None);
+    }
+
+    #[test]
+    fn non_mediawiki_thumb_paths_are_left_alone() {
+        assert_eq!(mediawiki_original("https://cdn.x.com/thumb/a.jpg"), None);
+        assert_eq!(mediawiki_original("https://x.com/thumb/1/12/A.jpg/big-B.jpg"), None);
     }
 
     #[test]
@@ -1134,29 +822,6 @@ mod tests {
         assert!(cb.is_running().await);
     }
 
-    /// End-to-end drive of the Case pipeline against real Chrome + real DOM:
-    /// build a gallery in the page, extract candidates, generalize one example,
-    /// and confirm only the 3 sibling thumbnails (not the header logo) match.
-    #[tokio::test]
-    #[ignore = "requires a real Chrome install; run manually with --ignored"]
-    async fn extract_and_generalize_live() {
-        let dir = std::env::temp_dir().join("bow_cb_extract");
-        let cb = ControlledBrowser::new(dir);
-        cb.ensure_launched(true).await.expect("launch");
-        cb.navigate("about:blank").await.expect("navigate");
-        let html = "<div id='g'>\
-            <div><a href='https://e.com/p/1'><img src='https://e.com/t1.jpg'></a></div>\
-            <div><a href='https://e.com/p/2'><img src='https://e.com/t2.jpg'></a></div>\
-            <div><a href='https://e.com/p/3'><img src='https://e.com/t3.jpg'></a></div>\
-            </div><header><a href='https://e.com/home'><img src='https://e.com/logo.png'></a></header>";
-        cb.exec_js(&format!("document.body.innerHTML = {:?}", html)).await.expect("set html");
-        let cands = cb.extract_candidates().await.expect("extract");
-        assert_eq!(cands.len(), 4, "3 grid thumbs + 1 logo");
-        let example = cands.iter().find(|c| c.href.as_deref() == Some("https://e.com/p/1")).expect("grid example");
-        let (recipe, sibs) = crate::tools::recipe::generalize(example, &cands, 0, "e.com");
-        assert_eq!(sibs.len(), 3, "the 3 gallery items, not the header logo");
-        assert!(recipe.link_selector.is_some(), "grid items are links");
-    }
 }
 
 

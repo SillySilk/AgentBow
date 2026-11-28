@@ -178,6 +178,31 @@ pub(crate) fn numeric_slot_dirs(base: &Path) -> Vec<(u64, String, PathBuf)> {
     slots
 }
 
+/// The image sets George's downloads have made (folders under
+/// `<workspace>ow-images`), newest first, each with its image count.
+pub async fn list_sets(State(s): State<HttpState>) -> Response {
+    let root = s.app.config.workspace_root.join("bow-images");
+    let mut sets: Vec<(std::time::SystemTime, serde_json::Value)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for e in entries.flatten() {
+            let path = e.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let mut imgs = Vec::new();
+            crate::tools::image_curate::collect_images(&path, true, &mut imgs);
+            let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            sets.push((modified, json!({
+                "name": e.file_name().to_string_lossy(),
+                "path": path.to_string_lossy(),
+                "count": imgs.len(),
+            })));
+        }
+    }
+    sets.sort_by(|a, b| b.0.cmp(&a.0));
+    Json(json!({ "sets": sets.into_iter().map(|(_, v)| v).collect::<Vec<_>>() })).into_response()
+}
+
 /// List the numbered set folders under `dir`, each with an image count.
 pub async fn list_slots(State(s): State<HttpState>, Query(q): Query<DirQuery>) -> Response {
     let Some(base) = within_workspace(&s.app.config.workspace_root, &q.dir) else {
@@ -194,87 +219,22 @@ pub async fn list_slots(State(s): State<HttpState>, Query(q): Query<DirQuery>) -
     Json(json!({ "base": base.to_string_lossy(), "slots": slots })).into_response()
 }
 
+/// What the shared engine has loaded (the picking page shows it).
 pub async fn engine_status(State(s): State<HttpState>) -> Json<serde_json::Value> {
-    let st = s.app.llm_engine.status().await;
+    let st = s.app.engine.status().await;
     Json(serde_json::to_value(st).unwrap_or_else(|_| json!({"state":"stopped"})))
-}
-
-fn models_payload(dir: &Path) -> serde_json::Value {
-    let models: Vec<serde_json::Value> = crate::llm_engine::scan_models(dir)
-        .into_iter()
-        .map(|m| json!({
-            "name": m.name, "path": m.path, "size_bytes": m.size_bytes,
-            "quant": m.quant, "vision": m.mmproj.is_some(),
-            "loadable": crate::llm_engine::is_loadable_quant(&m.quant),
-        }))
-        .collect();
-    json!({ "dir": dir.to_string_lossy(), "models": models })
-}
-
-pub async fn engine_models(State(s): State<HttpState>) -> Json<serde_json::Value> {
-    let dir = s.app.models_dir.lock().unwrap().clone();
-    Json(models_payload(&dir))
-}
-
-#[derive(Deserialize)]
-pub(crate) struct LoadReq {
-    pub path: String,
-}
-
-pub async fn engine_load(
-    State(s): State<HttpState>,
-    Json(req): Json<LoadReq>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let dir = s.app.models_dir.lock().unwrap().clone();
-    let entry = crate::llm_engine::scan_models(&dir)
-        .into_iter()
-        .find(|m| m.path == Path::new(&req.path))
-        .ok_or_else(|| {
-            (StatusCode::BAD_REQUEST, Json(json!({"error": "model not found in models dir"})))
-        })?;
-    s.app
-        .llm_engine
-        .load(entry, s.app.config.ctx_size)
-        .await
-        .map(|_| Json(json!({"ok": true})))
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))))
-}
-
-pub async fn engine_stop(State(s): State<HttpState>) -> Json<serde_json::Value> {
-    s.app.llm_engine.stop().await;
-    Json(json!({"ok": true}))
-}
-
-#[derive(Deserialize)]
-pub(crate) struct DirReq {
-    pub dir: String,
-}
-
-pub async fn engine_models_dir(
-    State(s): State<HttpState>,
-    Json(req): Json<DirReq>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let p = PathBuf::from(&req.dir);
-    if !p.is_dir() {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "not a directory"}))));
-    }
-    *s.app.models_dir.lock().unwrap() = p.clone();
-    Ok(Json(models_payload(&p)))
 }
 
 pub fn routes() -> Router<HttpState> {
     Router::new()
         .route("/api/images", get(list_images))
         .route("/api/slots", get(list_slots))
+        .route("/api/sets", get(list_sets))
         .route("/api/thumb", get(thumb))
         .route("/api/images/delete", post(delete_images))
         .route("/api/curate/dedupe", post(dedupe))
         .route("/api/open-folder", post(open_folder))
         .route("/api/engine", get(engine_status))
-        .route("/api/models", get(engine_models))
-        .route("/api/engine/load", post(engine_load))
-        .route("/api/engine/stop", post(engine_stop))
-        .route("/api/engine/models-dir", post(engine_models_dir))
 }
 
 #[cfg(test)]
@@ -431,27 +391,5 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
         assert!(std::str::from_utf8(&body).unwrap().contains("\"state\":\"stopped\""));
-    }
-
-    #[tokio::test]
-    async fn engine_load_rejects_bad_path() {
-        use axum::body::Body;
-        use axum::http::{Request, StatusCode};
-        use tower::ServiceExt;
-
-        let state = crate::http::HttpState::test_state(std::env::temp_dir());
-        let app = routes().with_state(state);
-        let res = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/engine/load")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"path":"C:\\nope\\missing.gguf"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 }

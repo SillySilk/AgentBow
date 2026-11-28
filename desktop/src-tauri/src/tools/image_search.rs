@@ -18,11 +18,6 @@ fn is_cancelled(cancel: &CancelFlag) -> bool {
     cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
 }
 
-/// Public wrapper over the private cancel check, for the case-run loop in `server.rs`.
-pub fn cancel_check(cancel: &CancelFlag) -> bool {
-    is_cancelled(cancel)
-}
-
 // ── OpenAI-compatible chat-completion response types ─────────────────────────
 
 #[derive(Deserialize)]
@@ -1372,6 +1367,14 @@ fn safe_redirect_policy() -> reqwest::redirect::Policy {
 const MAX_IMAGE_BYTES: usize = 6 * 1024 * 1024; // 6 MB
 
 /// Download an image URL, returning (bytes, extension).
+const HONEST_USER_AGENT: &str = "AgentBow/1.0 (personal image collection; local use)";
+
+fn is_wikimedia(url: &str) -> bool {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).is_some_and(|h| {
+        h == "wikimedia.org" || h.ends_with(".wikimedia.org") || h == "wikipedia.org" || h.ends_with(".wikipedia.org")
+    })
+}
+
 /// Streams in chunks, validates magic bytes, enforces size cap.
 async fn download_image_bytes(client: &reqwest::Client, url: &str) -> Result<(Vec<u8>, &'static str)> {
     use futures_util::StreamExt;
@@ -1388,10 +1391,15 @@ async fn download_image_bytes(client: &reqwest::Client, url: &str) -> Result<(Ve
         "https://www.google.com/"
     };
 
-    let resp = client.get(url)
+    let mut req = client.get(url)
         .header("Referer", referer)
-        .header("Accept", "image/jpeg,image/png,image/gif,image/*;q=0.8")
-        .send().await
+        .header("Accept", "image/jpeg,image/png,image/gif,image/*;q=0.8");
+    // Wikimedia asks scripts to name themselves and blocks browser look-alikes
+    // (HTTP 429/403); everywhere else the browser identity is what works.
+    if is_wikimedia(url) {
+        req = req.header("User-Agent", HONEST_USER_AGENT);
+    }
+    let resp = req.send().await
         .map_err(|e| anyhow::anyhow!("request: {}", e))?;
 
     if !resp.status().is_success() {
@@ -1980,6 +1988,14 @@ mod tests {
         let p = default_verify_prompt("Carol Brady", true);
         assert!(p.contains("Only the subject"));
         assert!(p.contains("\"keep\""), "the answer format must survive");
+    }
+
+    #[test]
+    fn only_wikimedia_hosts_get_the_named_user_agent() {
+        assert!(is_wikimedia("https://upload.wikimedia.org/wikipedia/commons/a/ab/X.jpg"));
+        assert!(is_wikimedia("https://en.wikipedia.org/x.png"));
+        assert!(!is_wikimedia("https://notwikimedia.org.evil.com/x.jpg"));
+        assert!(!is_wikimedia("https://i.pinimg.com/x.jpg"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "name": "Agent Bow",
-  "tagline": "Local AI agent",
+  "tagline": "George's image toolbox",
   "launch": "bow.bat",
   "image": "tile.png",
   "repos": [
