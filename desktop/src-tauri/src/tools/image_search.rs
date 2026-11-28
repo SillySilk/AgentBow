@@ -889,6 +889,9 @@ async fn scrape_via_browser(
 
     // …and only treat it as a real captcha if a challenge marker is also present.
     if is_captcha_page(&html) {
+        // Put the challenge in front of the user; the tab is otherwise one of
+        // several in a window they may not even be looking at.
+        browser.show_tab(tab).await;
         emit(ScrapeEvent::Phase {
             label: format!("Solve the captcha for {} in the browser window — then it continues…", source),
         });

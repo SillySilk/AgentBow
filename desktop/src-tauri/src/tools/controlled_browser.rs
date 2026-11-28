@@ -220,6 +220,19 @@ impl ControlledBrowser {
         }
     }
 
+    /// Bring the named tab to the front so the user can act in it (a captcha).
+    pub async fn show_tab(&self, key: &str) {
+        let page = {
+            let guard = self.inner.lock().await;
+            guard.as_ref().and_then(|st| st.tabs.get(key).cloned())
+        };
+        if let Some(page) = page {
+            if let Err(e) = page.bring_to_front().await {
+                tracing::warn!(tab = key, "could not bring tab to front: {}", e);
+            }
+        }
+    }
+
     /// Exclusive use of the named tab until the guard is dropped. Two scrapes run at
     /// once share the per-engine tabs: without this, the second navigation replaced
     /// the first's results page and both runs read the same page — one query got the
