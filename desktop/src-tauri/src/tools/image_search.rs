@@ -511,56 +511,63 @@ fn default_verify_prompt(query: &str) -> String {
     )
 }
 
-/// Parse a vision reply into (keep, reason). Lenient: grabs the first `{…}` object.
-/// On any parse failure, defaults to keep=true with a flag so parser issues never
-/// silently discard valid images.
+/// Parse a vision reply into (keep, reason): the last `{…}` object holding a
+/// boolean `keep`. Fails closed: with the check switched on, an image is kept only
+/// on an explicit `"keep": true`. Keeping by default let a reasoning model that ran
+/// out of tokens mid-thought wave through nearly every image, explicit ones included.
 fn parse_verdict(reply: &str) -> (bool, String) {
-    if let (Some(s), Some(e)) = (reply.find('{'), reply.rfind('}')) {
-        if e > s {
+    let mut end = reply.len();
+    while let Some(e) = reply[..end].rfind('}') {
+        if let Some(s) = reply[..e].rfind('{') {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&reply[s..=e]) {
-                let keep = v["keep"].as_bool().unwrap_or(true);
-                let reason = v["reason"].as_str().unwrap_or("").to_string();
-                return (keep, reason);
+                if let Some(keep) = v["keep"].as_bool() {
+                    let reason = v["reason"].as_str().unwrap_or("").to_string();
+                    return (keep, reason);
+                }
             }
         }
+        end = e;
     }
-    (true, format!("unparsed verdict (kept): {:.80}", reply.replace('\n', " ")))
+    (false, format!("no clear verdict (rejected): {:.80}", reply.replace('\n', " ")))
 }
 
-/// Judge already-downloaded image bytes with the vision model. Mirrors
-/// `image_verify`'s WebP→PNG transcode + size cap. Never panics; on model/transcode
-/// failure it keeps the image (flagged) rather than losing it.
-async fn vision_judge(bytes: &[u8], ext: &str, cfg: &VerifyConfig) -> (bool, String) {
-    let mut data = bytes.to_vec();
-    let mut ext = ext.to_string();
-    if ext == "webp" {
-        if let Ok(img) = image::load_from_memory(&data) {
-            let mut buf = Vec::new();
-            if img
-                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-                .is_ok()
-            {
-                data = buf;
-                ext = "png".to_string();
-            }
-        }
-    }
-    if data.len() > MAX_VERIFY_BYTES {
-        return (true, "too large to verify — kept".to_string());
-    }
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
-    let mime = match ext.as_str() {
-        "png" => "image/png",
-        "gif" => "image/gif",
-        _ => "image/jpeg",
+/// Room for a reasoning model to think before it answers. 200 tokens cut nearly
+/// every verdict off mid-thought.
+const JUDGE_MAX_TOKENS: u32 = 4096;
+
+/// Longest side, in pixels, of the copy shown to the vision model. Plenty to judge
+/// subject and quality, and it keeps large originals under the request size limit.
+const JUDGE_MAX_DIM: u32 = 1024;
+
+/// Judge already-downloaded image bytes with the vision model. Fails closed: an
+/// image that can't be decoded, a model error, or an unclear answer all reject it.
+async fn vision_judge(bytes: &[u8], _ext: &str, cfg: &VerifyConfig) -> (bool, String) {
+    let img = match image::load_from_memory(bytes) {
+        Ok(i) => i,
+        Err(e) => return (false, format!("could not decode for the check (rejected): {}", e)),
     };
-    let data_uri = format!("data:{};base64,{}", mime, b64);
-    match call_vision_model(&data_uri, &cfg.prompt, &cfg.base_url, &cfg.model, 200).await {
-        Ok(reply) => {
-            debug!("vision verdict: {:.120}", reply.replace('\n', " "));
-            parse_verdict(&reply)
+    let img = {
+        use image::GenericImageView;
+        let (w, h) = img.dimensions();
+        if w.max(h) > JUDGE_MAX_DIM {
+            img.resize(JUDGE_MAX_DIM, JUDGE_MAX_DIM, image::imageops::FilterType::Triangle)
+        } else {
+            img
         }
-        Err(e) => (true, format!("vision error — kept: {}", e)),
+    };
+    let mut buf = Vec::new();
+    if let Err(e) = img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png) {
+        return (false, format!("could not prepare for the check (rejected): {}", e));
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+    let data_uri = format!("data:image/png;base64,{}", b64);
+    match call_vision_model(&data_uri, &cfg.prompt, &cfg.base_url, &cfg.model, JUDGE_MAX_TOKENS).await {
+        Ok(reply) => {
+            let (keep, reason) = parse_verdict(&reply);
+            debug!("vision verdict: keep={} {:.160}", keep, reason.replace('\n', " "));
+            (keep, reason)
+        }
+        Err(e) => (false, format!("vision error (rejected): {}", e)),
     }
 }
 
@@ -1978,10 +1985,17 @@ mod tests {
         let (k, r) = parse_verdict("sure: {\"keep\": false, \"reason\": \"blurry\"} done");
         assert!(!k);
         assert_eq!(r, "blurry");
-        // Malformed → keep (never silently drop a valid image)
-        let (k, r) = parse_verdict("the model rambled with no json");
-        assert!(k);
-        assert!(r.contains("unparsed"));
+        // No clear answer (e.g. cut off mid-reasoning) → reject: fail closed.
+        let (k, r) = parse_verdict("The user wants me to judge an image based on three");
+        assert!(!k);
+        assert!(r.contains("rejected"));
+        // Reasoning that quotes the format before the real answer: the last verdict wins.
+        let (k, _) = parse_verdict(
+            "Format is {\"keep\": true or false}. Thinking... ```json {\"keep\": false, \"reason\": \"two people\"} ```");
+        assert!(!k);
+        // A brace without a keep field is not a verdict.
+        let (k, _) = parse_verdict("{\"note\": 1}");
+        assert!(!k);
     }
 
     fn write_test_png(path: &Path) {
