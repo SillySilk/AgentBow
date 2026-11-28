@@ -6,6 +6,7 @@
 
 pub mod controlled_browser;
 pub mod image_curate;
+pub mod faces;
 pub mod image_search;
 
 use anyhow::Result;
@@ -98,6 +99,33 @@ pub fn tool_schemas() -> Vec<Value> {
                 "required": ["dir"]
             }
         }),
+        json!({
+            "name": "image_face_match",
+            "description": "Keep only one person in a folder: compare every face in every picture with the person in 1-3 reference pictures (face recognition, runs on the CPU). Reports each picture's best similarity (1.0 = same picture; same person is usually 0.4-0.8, different people below 0.3). Group shots count as a match if the person is anywhere in them. Pictures with no clear face (too small, turned away) are listed as unsure. Non-destructive: with apply=true, non-matches are MOVED into '_not_them' and unsure ones into '_face_unsure'.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Folder of pictures to check." },
+                    "reference": { "type": "array", "items": { "type": "string" }, "description": "1-3 pictures that clearly show the person (one face each; the largest face is used)." },
+                    "threshold": { "type": "number", "description": "Similarity needed to count as the same person. Default 0.35; raise to be stricter." },
+                    "apply": { "type": "boolean", "description": "false (default) = report only; true = move non-matches and unsure pictures out." }
+                },
+                "required": ["dir", "reference"]
+            }
+        }),
+        json!({
+            "name": "image_face_sort",
+            "description": "Sort a folder of pictures by who is in them (face recognition on the main, largest face; runs on the CPU). Reports the groups found. Non-destructive: with apply=true, each group is MOVED into 'person_1', 'person_2', … (largest group first) and pictures with no clear face into '_no_face'. Look at a picture from each group to name them.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Folder of pictures to sort." },
+                    "threshold": { "type": "number", "description": "Similarity needed to join a group. Default 0.4; raise to split lookalikes, lower to merge one person's different looks." },
+                    "apply": { "type": "boolean", "description": "false (default) = report only; true = move pictures into person_N folders." }
+                },
+                "required": ["dir"]
+            }
+        }),
     ]
 }
 
@@ -166,6 +194,30 @@ pub async fn dispatch(tool_name: &str, input: &Value, ctx: &ToolCtx<'_>) -> Resu
             ).await?;
             Ok(json!(s))
         }
+        "image_face_match" => {
+            let dir = input["dir"].as_str()
+                .ok_or_else(|| anyhow::anyhow!("image_face_match: missing 'dir'"))?.to_string();
+            let reference: Vec<std::path::PathBuf> = input["reference"].as_array()
+                .ok_or_else(|| anyhow::anyhow!("image_face_match: missing 'reference' (list of pictures)"))?
+                .iter().filter_map(|v| v.as_str().map(std::path::PathBuf::from)).collect();
+            let threshold = input["threshold"].as_f64().unwrap_or(0.35) as f32;
+            let apply = input["apply"].as_bool().unwrap_or(false);
+            // Face work is CPU-heavy: keep it off the async workers.
+            let s = tokio::task::spawn_blocking(move || {
+                faces::face_match(std::path::Path::new(&dir), &reference, threshold, apply)
+            }).await??;
+            Ok(json!(s))
+        }
+        "image_face_sort" => {
+            let dir = input["dir"].as_str()
+                .ok_or_else(|| anyhow::anyhow!("image_face_sort: missing 'dir'"))?.to_string();
+            let threshold = input["threshold"].as_f64().unwrap_or(0.4) as f32;
+            let apply = input["apply"].as_bool().unwrap_or(false);
+            let s = tokio::task::spawn_blocking(move || {
+                faces::face_sort(std::path::Path::new(&dir), threshold, apply)
+            }).await??;
+            Ok(json!(s))
+        }
         other => Err(anyhow::anyhow!("unknown tool '{}'", other)),
     }
 }
@@ -183,7 +235,8 @@ mod tests {
     fn only_image_tools_are_offered() {
         let names: Vec<String> = tool_schemas().iter()
             .map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        assert_eq!(names, ["image_verify", "image_dedupe", "image_stats", "image_resize", "image_autotag"]);
+        assert_eq!(names, ["image_verify", "image_dedupe", "image_stats", "image_resize", "image_autotag",
+                           "image_face_match", "image_face_sort"]);
     }
 
     #[test]

@@ -46,7 +46,7 @@ George's model does the thinking; Bow does image work:
   real browser, with a size floor, de-duplication and a vision photo check
 - **page grab**: every image on one web page
 - **tools**: `image_verify`, `image_dedupe`, `image_stats`, `image_resize`,
-  `image_autotag` (LoRA captions)
+  `image_autotag` (LoRA captions), `image_face_match`, `image_face_sort`
 - **the picking page** (`http://127.0.0.1:9357`): review a downloaded set,
   delete misses, cull duplicates
 
@@ -66,6 +66,8 @@ axum REST + WebSocket + tray icon.
   - `tools/image_search.rs` — search engines, downloads, photo check
   - `tools/controlled_browser.rs` — the scrape browser (Edge/Chrome, own profile)
   - `tools/image_curate.rs` — dedupe, stats, resize
+  - `tools/faces.rs` — face finder/recognizer (buffalo_l, ONNX Runtime, CPU):
+    `image_face_match`, `image_face_sort`
   - `server.rs` — WebSocket: `scrape_request`, `page_scrape_request`,
     `stop_scrape`, with progress events
   - `llm_engine.rs` — asks the shared engine which model is loaded
@@ -73,7 +75,8 @@ axum REST + WebSocket + tray icon.
 - `desktop/webapp/` — the picking page (React/TypeScript), built to
   `desktop/webapp/dist` and served by the backend.
 - `desktop/.env` — `BOW_SECRET`, `BOW_WS_PORT`, `BOW_WORKSPACE`,
-  `BOW_ENGINE_URL` (all required).
+  `BOW_ENGINE_URL` (all required); `BOW_FACE_MODELS` for the face tools.
+  Quote Windows paths and double their backslashes.
 - `bow.bat` / `kill-bow.bat` — build-and-open the picking page / stop Bow (repo
   root by convention).
 

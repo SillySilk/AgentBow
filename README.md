@@ -17,6 +17,8 @@ shared engine run by Engine Manager.
 | `image_stats` | Count, formats, sizes and broken files in a folder. |
 | `image_resize` | Resize/convert a folder into a new folder for training. |
 | `image_autotag` | Write LoRA caption `.txt` files next to each image, with a trigger word. |
+| `image_face_match` | Keep only one person: compare every face with 1-3 reference pictures; move non-matches to `_not_them`, no-clear-face pictures to `_face_unsure`. |
+| `image_face_sort` | Split a folder into `person_1`, `person_2`, … by the main face in each picture. |
 
 The first two run over Bow's WebSocket (they stream progress); the rest are
 `POST /api/tools/call` (header `x-bow-token: <BOW_SECRET>`). `GET /api/tools`
@@ -32,6 +34,10 @@ or `bow-desktop --list-tools` lists them.
   misses, cull duplicates or open the folder. `kill-bow.bat` stops Bow.
 - **Engine:** the shared engine from Engine Manager (`BOW_ENGINE_URL`). Bow
   never starts, loads or stops a model.
+- **Faces:** InsightFace buffalo_l (SCRFD-10G finder + ArcFace R50 recognizer)
+  run with ONNX Runtime on the CPU, so the graphics card stays free for the
+  engine. Same person usually scores 0.4-0.8, different people below 0.3.
+  The weights are licensed for non-commercial research: fine for personal use.
 - **Captchas:** when a search engine asks "are you a robot?", Bow brings that
   tab to the front and waits two minutes; George's add-on shows a Windows
   pop-up.
@@ -49,7 +55,11 @@ BOW_SECRET=<any long random string>
 BOW_WS_PORT=9357
 BOW_WORKSPACE="C:\\AI\\workspace"
 BOW_ENGINE_URL=http://127.0.0.1:8090
+BOW_FACE_MODELS="C:\Users\<you>\.insightface\models\buffalo_l"
 ```
+
+Windows paths go in double quotes with doubled backslashes; unquoted, the
+`.env` reader stops at the first backslash.
 
 Then run `bow.bat` once to build.
 

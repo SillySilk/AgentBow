@@ -32,7 +32,8 @@ pub(crate) fn collect_images(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if recursive && path.file_name().and_then(|n| n.to_str()) != Some("_bow_dupes") {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if recursive && !matches!(name, "_bow_dupes" | "_not_them" | "_face_unsure") {
                 collect_images(&path, recursive, out);
             }
         } else if is_image_path(&path) {
@@ -411,7 +412,7 @@ fn file_name(p: &Path) -> String {
 
 /// A destination path inside `dir` for `src`'s file name, suffixing a counter if
 /// a file with that name already exists.
-fn unique_dest(dir: &Path, src: &Path) -> PathBuf {
+pub(crate) fn unique_dest(dir: &Path, src: &Path) -> PathBuf {
     let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let candidate = dir.join(name);
     if !candidate.exists() {
