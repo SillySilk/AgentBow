@@ -207,6 +207,8 @@ struct BrowserState {
 pub struct ControlledBrowser {
     inner: Arc<Mutex<Option<BrowserState>>>,
     profile_dir: PathBuf,
+    /// One user at a time per named tab (see `lock_tab`).
+    tab_locks: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl ControlledBrowser {
@@ -214,7 +216,22 @@ impl ControlledBrowser {
         ControlledBrowser {
             inner: Arc::new(Mutex::new(None)),
             profile_dir,
+            tab_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    /// Exclusive use of the named tab until the guard is dropped. Two scrapes run at
+    /// once share the per-engine tabs: without this, the second navigation replaced
+    /// the first's results page and both runs read the same page — one query got the
+    /// other's images (Carol and Mike Brady runs: 8 of 8 identical files).
+    pub async fn lock_tab(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self.tab_locks.lock().unwrap_or_else(|p| p.into_inner());
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
     }
 
     /// Close the browser and its processes (used before Bow exits).
@@ -1115,5 +1132,24 @@ mod tests {
         let (recipe, sibs) = crate::tools::recipe::generalize(example, &cands, 0, "e.com");
         assert_eq!(sibs.len(), 3, "the 3 gallery items, not the header logo");
         assert!(recipe.link_selector.is_some(), "grid items are links");
+    }
+}
+
+
+#[cfg(test)]
+mod tab_lock_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_named_tab_has_one_user_at_a_time() {
+        let b = ControlledBrowser::new(std::env::temp_dir().join("bow_tab_lock_test"));
+        let first = b.lock_tab("bing").await;
+        let b2 = b.clone();
+        let waiter = tokio::spawn(async move { let _g = b2.lock_tab("bing").await; });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "second user got the tab while the first held it");
+        let _other = b.lock_tab("yandex").await; // other engines are not blocked
+        drop(first);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await.unwrap().unwrap();
     }
 }

@@ -852,6 +852,9 @@ async fn scrape_via_browser(
 ) -> ScrapeResult {
     let BrowserFetch { browser, log_dir, progress } = *fetch;
     let emit = |e: ScrapeEvent| { if let Some(tx) = progress { let _ = tx.send(e); } };
+    // Hold this engine's tab from navigation through the last read (captcha wait
+    // included), so a concurrent run can't swap the page out underneath us.
+    let _tab = browser.lock_tab(tab).await;
 
     // Bounded so one wedged tab can only cost this engine its page, never stall the
     // `join_all` that the other engines (and the whole run) are waiting behind.
