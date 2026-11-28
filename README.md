@@ -55,7 +55,7 @@ BOW_SECRET=<any long random string>
 BOW_WS_PORT=9357
 BOW_WORKSPACE="C:\\AI\\workspace"
 BOW_ENGINE_URL=http://127.0.0.1:8090
-BOW_FACE_MODELS="C:\Users\<you>\.insightface\models\buffalo_l"
+BOW_FACE_MODELS="C:\\Users\\<you>\\.insightface\\models\\buffalo_l"
 ```
 
 Windows paths go in double quotes with doubled backslashes; unquoted, the
