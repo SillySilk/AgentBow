@@ -128,7 +128,7 @@ pub async fn dedupe(State(s): State<HttpState>, Json(b): Json<DedupeBody>) -> Re
     };
     match crate::tools::image_curate::image_dedupe(
         &dir.to_string_lossy(),
-        b.threshold.unwrap_or(10),
+        b.threshold.unwrap_or(crate::tools::image_curate::DEDUPE_DIST),
         false,
         b.apply.unwrap_or(false),
     )

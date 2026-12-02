@@ -44,7 +44,11 @@ pub(crate) fn collect_images(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>
 
 /// Max Hamming distance between two 64-bit pHashes for the images to count as the
 /// same. Shared by `image_dedupe` and the download-time dedup in `image_search`.
-pub(crate) const DEDUPE_DIST: u32 = 10;
+/// 1, not the textbook 10: photos of one person in a similar pose sit within 10 of
+/// each other, and grouping chains them, so 10 set aside 26 of 40 different photos
+/// of the same actress as "duplicates" (only 2 were). Real copies (resized or
+/// re-saved) stay within 1.
+pub(crate) const DEDUPE_DIST: u32 = 1;
 
 /// Perceptual hash (Mean + DCT = classic pHash) of encoded image bytes. Returns
 /// `None` when the bytes don't decode. Lets callers dedup downloaded images in-memory
@@ -484,7 +488,7 @@ mod tests {
             if (x / 64 + y / 64) % 2 == 0 { [0, 0, 0] } else { [255, 255, 255] }
         });
 
-        let report = image_dedupe(dir.to_str().unwrap(), 10, false, true).await.unwrap();
+        let report = image_dedupe(dir.to_str().unwrap(), DEDUPE_DIST, false, true).await.unwrap();
         assert!(report.contains("1 near-duplicate group"), "report: {report}");
         assert!(dir.join("grad_big.png").exists(), "keeper should remain");
         assert!(!dir.join("grad_small.png").exists(), "dup should be moved");

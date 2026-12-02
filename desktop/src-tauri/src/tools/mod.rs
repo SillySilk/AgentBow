@@ -50,7 +50,7 @@ pub fn tool_schemas() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "dir": { "type": "string", "description": "Absolute path to the folder of images." },
-                    "threshold": { "type": "integer", "description": "Max Hamming distance (0=identical) for two images to count as duplicates. Default 10. Lower = stricter." },
+                    "threshold": { "type": "integer", "description": "Max Hamming distance (0=identical) for two images to count as duplicates. Default 1 (true copies only); higher values start treating different photos of the same subject as duplicates." },
                     "recursive": { "type": "boolean", "description": "Recurse into subfolders. Default false." },
                     "apply": { "type": "boolean", "description": "false (default) = report only; true = move duplicates into _bow_dupes." }
                 },
@@ -153,7 +153,7 @@ pub async fn dispatch(tool_name: &str, input: &Value, ctx: &ToolCtx<'_>) -> Resu
             let dir = input["dir"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("image_dedupe: missing 'dir'"))?;
-            let threshold = input["threshold"].as_u64().unwrap_or(10) as u32;
+            let threshold = input["threshold"].as_u64().map_or(image_curate::DEDUPE_DIST, |t| t as u32);
             let recursive = input["recursive"].as_bool().unwrap_or(false);
             let apply = input["apply"].as_bool().unwrap_or(false);
             let s = image_curate::image_dedupe(dir, threshold, recursive, apply).await?;
